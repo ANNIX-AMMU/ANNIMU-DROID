@@ -1,0 +1,72 @@
+name: Build ANNIMU-DROID Debian package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential debhelper dh-python dh-apparmor devscripts dpkg-dev
+      - name: Check Python syntax
+        run: |
+          python3 - <<'PYTHON'
+          import ast
+          from pathlib import Path
+          for path in [Path("waydroid.py"), *Path("tools").rglob("*.py")]:
+              ast.parse(path.read_bytes(), filename=str(path))
+          PYTHON
+      - name: Set fork build version
+        env:
+          DEBFULLNAME: ANNIMU-DROID maintainers
+          DEBEMAIL: noreply@users.noreply.github.com
+        run: |
+          version="$(dpkg-parsechangelog --show-field Version)+annimu.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          dch --newversion "$version" --distribution noble "Build ANNIMU-DROID community fork from ${GITHUB_SHA}."
+      - name: Build Debian package
+        run: dpkg-buildpackage --build=binary --no-sign
+      - name: Validate and collect package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          packages=(../waydroid_*_all.deb)
+          test "${#packages[@]}" -eq 1
+          test -f "${packages[0]}"
+          dpkg-deb --info "${packages[0]}"
+          dpkg-deb --contents "${packages[0]}" > dist/package-contents.txt
+          dpkg-deb --field "${packages[0]}" Depends | grep -q python3-gbinder
+          package_root="$(mktemp -d)"
+          dpkg-deb --extract "${packages[0]}" "$package_root"
+          test -x "$package_root/usr/lib/waydroid/waydroid.py"
+          test -L "$package_root/usr/bin/waydroid"
+          test -f "$package_root/lib/systemd/system/waydroid-container.service"
+          test -f "$package_root/etc/apparmor.d/lxc/lxc-waydroid"
+          cp "${packages[0]}" dist/
+          printf '%s\n' "$GITHUB_SHA" > dist/SOURCE_COMMIT.txt
+          (cd dist && sha256sum ./*.deb > SHA256SUMS)
+      - name: Upload ANNIMU-DROID package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ANNIMU-DROID-DEB-${{ github.run_number }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
