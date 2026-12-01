@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+python3 -c 'import gbinder, dbus, gi'
+test -x /usr/bin/waydroid
+test -f /lib/systemd/system/waydroid-container.service
+# Validate the actual installed kernel/module, not just its package name.
+for config in /boot/config-*; do
+    grep -Eq '^CONFIG_ANDROID_BINDER_IPC=(m|y)$' "$config"
+    grep -q '^CONFIG_MEMFD_CREATE=y$' "$config"
+    kernel=${config#/boot/config-}
+    if grep -q '^CONFIG_ANDROID_BINDER_IPC=m$' "$config"; then
+        modinfo -k "$kernel" binder_linux >/dev/null
+    fi
+done
+systemctl disable waydroid-container.service || true
+systemctl enable greetd.service NetworkManager.service
+# Avoid stale chroot identities; installed/live systems generate their own.
+truncate -s 0 /etc/machine-id
+rm -f /var/lib/dbus/machine-id
+mkdir -p /usr/share/annimu-droid
+dpkg-query -W -f='${Package}=${Version}\n' > /usr/share/annimu-droid/package-manifest.txt

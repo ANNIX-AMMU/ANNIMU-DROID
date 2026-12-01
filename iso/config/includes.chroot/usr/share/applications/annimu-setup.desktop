@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ANNIMU-DROID Setup
+Comment=Initialize or launch the ANNIMU-DROID Android container
+Exec=/usr/local/bin/annimu-launch
+Icon=waydroid
+Terminal=false
+Categories=System;

@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Weston
+if grep -qw 'annimu.software=1' /proc/cmdline; then
+    exec weston --renderer=pixman
+fi
+exec weston

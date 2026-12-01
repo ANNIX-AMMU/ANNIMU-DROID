@@ -17,6 +17,14 @@ The Android runtime environment ships with a minimal customized Android system
 image based on [LineageOS](https://lineageos.org/). The image is currently based
 on Android 13.
 
+## ANNIMU-DROID x64 live/install ISO
+
+For Intel/AMD PCs booted directly from USB without WSL2, see the
+[experimental live/install ISO guide](docs/ANNIMU-DROID-ISO.md). It includes GRUB
+boot/install choices, performance defaults, USB installation and existing-GRUB
+ISO loopback instructions. Secure Boot must be disabled for this image.
+Android runtime and hardware validation are separate from building the ISO.
+
 ## Install
 
 See install instructions [here](https://docs.waydro.id/usage/install-on-desktops)

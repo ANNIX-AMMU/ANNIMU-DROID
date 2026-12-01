@@ -1,0 +1,2 @@
+#!/bin/sh
+exec foot /usr/local/bin/annimu-setup

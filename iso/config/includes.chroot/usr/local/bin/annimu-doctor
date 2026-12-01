@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+printf 'Kernel: '; uname -r
+printf 'Root filesystem: '; findmnt -n -o FSTYPE /
+printf 'Android storage: '; findmnt -n -T /var/lib -o TARGET,FSTYPE
+printf 'Binder devices:\n'; ls -l /dev/binder /dev/hwbinder /dev/vndbinder
+printf 'Wayland display: %s\n' "${WAYLAND_DISPLAY:-not set}"
+printf 'Graphics devices:\n'; ls -l /dev/dri/ || true
+printf 'Network:\n'; nmcli device status
+printf 'Container:\n'; systemctl --no-pager status waydroid-container.service || true

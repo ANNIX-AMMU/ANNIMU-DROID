@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+[[ $EUID == 0 && $# == 0 ]] || exit 1
+for flag in ssse3 sse4_2; do
+    grep -qw "$flag" /proc/cpuinfo || { echo "Android x86_64 requires CPU flag: $flag" >&2; exit 1; }
+done
+# Live overlay storage is not accepted as a validated Android host.
+mkdir -p /var/lib/waydroid
+fstype=$(findmnt -n -T /var/lib/waydroid -o FSTYPE)
+case "$fstype" in
+    ext4|xfs|btrfs) ;;
+    *) echo 'Install to an ext4 disk/USB first, or mount dedicated Linux storage at /var/lib/waydroid.' >&2; exit 1 ;;
+esac
+modprobe binder_linux devices=binder,hwbinder,vndbinder
+for device in binder hwbinder vndbinder; do test -c "/dev/$device"; done
+if [[ ! -s /var/lib/waydroid/waydroid.cfg ]]; then
+    waydroid init -s VANILLA
+fi
+if grep -qw 'annimu.software=1' /proc/cmdline; then
+    python3 - <<'PYTHON'
+import configparser
+from pathlib import Path
+p=Path('/var/lib/waydroid/waydroid.cfg')
+c=configparser.ConfigParser(); c.read(p)
+if not c.has_section('properties'): c.add_section('properties')
+c['properties']['ro.hardware.gralloc']='default'
+c['properties']['ro.hardware.egl']='swiftshader'
+with p.open('w') as f: c.write(f)
+PYTHON
+    waydroid upgrade -o
+fi
+systemctl start waydroid-container.service

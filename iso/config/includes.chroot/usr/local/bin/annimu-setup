@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+trap 'printf "\nPress Enter to close. "; read -r _' EXIT
+printf 'ANNIMU-DROID experimental x64\n\n'
+printf 'Connect Wi-Fi with: nmcli --ask device wifi connect YOUR_SSID\n'
+printf 'First setup downloads matching Android x86_64 VANILLA images.\n'
+printf 'Android needs an installed Linux system or dedicated Linux storage.\n\n'
+read -r -p 'Initialize/start Android now? [y/N] ' answer
+[[ $answer == y || $answer == Y ]] || exit 0
+[[ -n ${WAYLAND_DISPLAY:-} ]] || { echo 'Run inside the Wayland desktop.'; exit 1; }
+pkexec /usr/local/sbin/annimu-initialize
+# Session startup blocks; keep it alive while the UI runs.
+waydroid session start &
+session_pid=$!
+trap 'kill "$session_pid" 2>/dev/null || true' EXIT
+waydroid show-full-ui
