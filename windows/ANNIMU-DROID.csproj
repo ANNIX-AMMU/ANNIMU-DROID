@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ANNIMU-DROID-Windows-x64</AssemblyName>
+    <Version>0.1.0</Version>
+    <Company>ANNIMU-DROID community fork</Company>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="*.sh" />
+    <EmbeddedResource Include="payload/waydroid.deb" LogicalName="Annimu.Package" />
+    <EmbeddedResource Include="payload/SOURCE_COMMIT.txt" LogicalName="Annimu.SourceCommit" />
+    <EmbeddedResource Include="../LICENSE" LogicalName="Annimu.License" />
+  </ItemGroup>
+</Project>

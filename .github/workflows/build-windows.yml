@@ -1,0 +1,99 @@
+name: Build ANNIMU-DROID Windows x64 experimental
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'windows/**'
+      - '.github/workflows/build-windows.yml'
+      - 'waydroid.py'
+      - 'tools/**'
+      - 'data/**'
+      - 'debian/**'
+      - 'Makefile'
+      - 'dbus/**'
+      - 'systemd/**'
+      - 'LICENSE'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check setup scripts
+        run: |
+          for script in windows/*.sh; do bash -n "$script"; done
+          shellcheck windows/setup.sh windows/kernel.sh windows/runtime.sh
+      - name: Build Linux host payload
+        env:
+          DEBFULLNAME: ANNIMU-DROID maintainers
+          DEBEMAIL: noreply@users.noreply.github.com
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential debhelper dh-python dh-apparmor devscripts dpkg-dev
+          version="$(dpkg-parsechangelog --show-field Version)+annimu.windows.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          dch --newversion "$version" --distribution noble "ANNIMU-DROID experimental Windows WSL2 host payload."
+          dpkg-buildpackage --build=binary --no-sign
+          mkdir -p windows/payload
+          packages=(../waydroid_*_all.deb)
+          test "${#packages[@]}" -eq 1
+          dpkg-deb --info "${packages[0]}"
+          cp "${packages[0]}" windows/payload/waydroid.deb
+          printf '%s\n' "$GITHUB_SHA" > windows/payload/SOURCE_COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-host-payload
+          path: windows/payload/
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    needs: package
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-host-payload
+          path: windows/payload
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Publish self-contained x64 executable
+        run: dotnet publish windows/ANNIMU-DROID.csproj -c Release -r win-x64 --self-contained true -o dist
+      - name: Check executable and embedded payload
+        shell: pwsh
+        run: |
+          & ./dist/ANNIMU-DROID-Windows-x64.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher self-test failed' }
+          $exe = [IO.File]::ReadAllBytes((Resolve-Path dist/ANNIMU-DROID-Windows-x64.exe))
+          $pe = [BitConverter]::ToInt32($exe, 0x3c)
+          if ([BitConverter]::ToUInt16($exe, $pe + 4) -ne 0x8664) { throw 'Executable is not AMD64' }
+          Copy-Item windows/README.md dist/README-WINDOWS.md
+          Copy-Item LICENSE dist/LICENSE
+          Copy-Item windows/payload/SOURCE_COMMIT.txt dist/SOURCE_COMMIT.txt
+          Get-ChildItem dist -Filter *.pdb | Remove-Item
+          $hash = (Get-FileHash dist/ANNIMU-DROID-Windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ANNIMU-DROID-Windows-x64.exe" | Set-Content dist/SHA256SUMS -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ANNIMU-DROID-Windows-x64-Experimental-${{ github.run_number }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
