@@ -1,4 +1,4 @@
-# ANNIMU-DROID Windows x64 VM — experimental 0.2.1
+# ANNIMU-DROID Windows x64 VM — experimental 0.3.0
 
 A native Windows GUI with the original project icon that runs a separate Android x64 virtual machine using QEMU. This replaces the Windows WSL2 launcher. It does not use WSL, Ubuntu, Binder host drivers, or the Linux Waydroid host package. Linux .deb builds continue separately. The Windows guest is the Android OS supplied by your ISO, rather than the Waydroid container image.
 
@@ -41,3 +41,13 @@ QEMU, Android and their license terms are supplied by their respective publisher
 ## 0.2.1 reliability updates
 
 QEMU is detected in the saved location, a portable qemu subfolder, Program Files, or PATH. SDL/GTK display capability is checked before launch. Diagnostics reports QEMU version and available acceleration/display backends. New disk creation uses a unique temporary file and promotes it only after success; a failed creation does not leave a broken primary disk. ISO9660 and qcow2 signatures are checked before boot. The shutdown button uses QMP over redirected process pipes, with no network control port. Disk size selection applies to new disks only; it does not resize existing guest storage.
+
+## 0.3.0 emulator resource and device tuning
+
+Apply preset offers Balanced, Low memory and Performance resource budgets based on host RAM and logical processors. Presets allocate up to half the host physical RAM, with a 2 GB guest minimum; systems below 4 GB are not suitable for these budgets. CPU allocation reserves a logical processor when possible. Performance requests more resources; it does not guarantee higher frame rates. Presets only change guest RAM, vCPU count and the software translation cache; saved custom values remain unchanged until Apply preset is clicked. Restart the VM for changes to take effect.
+
+Software emulation uses multithreaded TCG with a preset-specific translation cache (64/128/256 MB). Hardware mode continues to use WHPX. This does not enable host GPU passthrough.
+
+Sparse disk / TRIM enables zero-write detection and discard forwarding on qcow2, with writeback caching that honors guest flushes. Actual space reclamation depends on guest/controller support and host storage. It is not a substitute for shutting down cleanly.
+
+VirtIO disk, VirtIO network and VirtIO 2D graphics are optional and off by default. QEMU device availability is checked before launching; compatible drivers must also exist in the Android guest. Switching an installed guest from IDE to VirtIO can prevent booting; switch it back if needed, or choose the controller before installing. VirtIO graphics here remains 2D with OpenGL disabled and is not 3D acceleration. Disable Sound to remove the virtual audio devices when unnecessary. These options require guest-specific testing; no frame-rate, battery or temperature improvements have been measured.

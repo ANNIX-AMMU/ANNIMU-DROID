@@ -11,7 +11,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ANNIMU-DROID-Windows-x64</AssemblyName>
     <ApplicationIcon>payload/AppIcon.ico</ApplicationIcon>
-    <Version>0.2.1</Version>
+    <Version>0.3.0</Version>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="../data/AppIcon.png" LogicalName="Annimu.Icon" />

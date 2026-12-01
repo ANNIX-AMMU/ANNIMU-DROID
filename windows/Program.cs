@@ -20,6 +20,12 @@ internal static class Program
         public bool Hardware { get; set; } = true;
         public int DiskGB { get; set; } = 32;
         public string Display { get; set; } = "sdl";
+        public bool OptimizeDisk { get; set; } = true;
+        public bool VirtioDisk { get; set; }
+        public bool VirtioNetwork { get; set; }
+        public bool VirtioGraphics { get; set; }
+        public bool Sound { get; set; } = true;
+        public int TranslationCacheMB { get; set; } = 128;
     }
     [STAThread]
     static int Main(string[] args)
@@ -50,6 +56,31 @@ internal static class Program
     {
         File.WriteAllText(SettingsFile + ".tmp", JsonSerializer.Serialize(s, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(SettingsFile + ".tmp", SettingsFile, true);
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MemoryStatus
+    {
+        public uint Length, Load;
+        public ulong TotalPhysical, AvailablePhysical, TotalPageFile, AvailablePageFile, TotalVirtual, AvailableVirtual, AvailableExtendedVirtual;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+    internal static int HostMemoryMB()
+    {
+        var status = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+        return GlobalMemoryStatusEx(ref status) ? (int)Math.Min(status.TotalPhysical / (1024 * 1024), int.MaxValue) : 8192;
+    }
+    internal static (int Memory, int Cores, int Cache) Profile(string name, int hostMB, int processors)
+    {
+        int budget = Math.Clamp((hostMB / 2 / 512) * 512, 2048, 16384);
+        int spareCores = Math.Clamp(processors - 1, 1, 8);
+        return name switch
+        {
+            "Low memory" => (2048, Math.Min(2, spareCores), 64),
+            "Performance" => (Math.Min(8192, budget), spareCores, 256),
+            _ => (Math.Min(4096, budget), Math.Min(4, Math.Max(1, processors / 2)), 128)
+        };
     }
     internal static string FindQemu(string saved)
     {
@@ -90,15 +121,17 @@ internal static class Program
     internal static string[] Arguments(Settings s, string disk, bool installer)
     {
         if (s.Display is not ("sdl" or "gtk")) throw new ArgumentException("Unsupported QEMU display backend.");
+        if (s.TranslationCacheMB is < 32 or > 512) throw new ArgumentException("TCG cache must be 32–512 MB.");
         if (s.Memory is < 2048 or > 16384 || s.Cores is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(s));
         var result = new List<string> {
-            "-name", "ANNIMU-DROID", "-machine", "pc", "-accel", s.Hardware ? "whpx" : "tcg,thread=multi",
-            "-m", s.Memory.ToString(System.Globalization.CultureInfo.InvariantCulture), "-smp", s.Cores.ToString(),
-            "-drive", "file=" + DrivePath(disk) + ",if=ide,format=qcow2",
-            "-qmp", "stdio", "-vga", "std", "-display", s.Display + ",gl=off", "-nic", "user,model=e1000",
-            "-usb", "-device", "usb-tablet", "-audiodev", "dsound,id=audio0", "-device", "intel-hda", "-device", "hda-duplex,audiodev=audio0",
+            "-name", "ANNIMU-DROID", "-machine", "pc", "-accel", s.Hardware ? "whpx" : "tcg,thread=multi,tb-size=" + s.TranslationCacheMB,
+            "-m", s.Memory.ToString(System.Globalization.CultureInfo.InvariantCulture), "-smp", "cpus=" + s.Cores + ",sockets=1,cores=" + s.Cores + ",threads=1",
+            "-drive", "file=" + DrivePath(disk) + (s.VirtioDisk ? ",if=virtio" : ",if=ide") + ",format=qcow2" + (s.OptimizeDisk ? ",cache=writeback,discard=unmap,detect-zeroes=unmap" : ""),
+            "-qmp", "stdio", "-vga", s.VirtioGraphics ? "virtio" : "std", "-display", s.Display + ",gl=off", "-nic", s.VirtioNetwork ? "user,model=virtio-net-pci" : "user,model=e1000",
+            "-usb", "-device", "usb-tablet",
             "-boot", installer ? "order=d,menu=on" : "order=c,menu=on"
         };
+        if (s.Sound) result.AddRange(new[] { "-audiodev", "dsound,id=audio0", "-device", "intel-hda", "-device", "hda-duplex,audiodev=audio0" });
         if (installer) { if (string.IsNullOrWhiteSpace(s.Iso)) throw new ArgumentException("Choose an Android x64 ISO first."); result.AddRange(new[] { "-cdrom", s.Iso }); }
         return result.ToArray();
     }
@@ -114,10 +147,10 @@ internal static class Program
         var normal = Arguments(s, @"C:\Test User\disk,1.qcow2", false);
         var install = Arguments(s, @"C:\Test User\disk,1.qcow2", true);
         if (normal.Contains("-cdrom") || !install.Contains(s.Iso)) throw new Exception("ISO boot selection failed");
-        if (!normal.Contains(@"file=C:\Test User\disk,,1.qcow2,if=ide,format=qcow2")) throw new Exception("Disk path escaping failed");
+        if (!normal.Any(x => x.StartsWith(@"file=C:\Test User\disk,,1.qcow2,if=ide,format=qcow2", StringComparison.Ordinal))) throw new Exception("Disk path escaping failed");
         if (!normal.Contains("whpx")) throw new Exception("WHPX acceleration missing");
         s.Hardware = false;
-        if (!Arguments(s, "disk.qcow2", false).Contains("tcg,thread=multi")) throw new Exception("Software mode missing");
+        if (!Arguments(s, "disk.qcow2", false).Contains("tcg,thread=multi,tb-size=128")) throw new Exception("Software mode missing");
         if (normal.Any(x => x.Contains("wsl", StringComparison.OrdinalIgnoreCase))) throw new Exception("Unexpected WSL dependency");
         var p = ProcessInfo(@"C:\Program Files\qemu\qemu-system-x86_64.exe", install);
         if (p.UseShellExecute || p.ArgumentList.Count != install.Length) throw new Exception("Unsafe argument handling");
@@ -140,6 +173,16 @@ internal static class Program
             if (!rejected) throw new Exception("Invalid ISO accepted");
         }
         finally { File.Delete(sample); }
+        foreach (var host in new[] { (4096, 1), (8192, 8), (65536, 32) })
+        foreach (var profile in new[] { "Low memory", "Balanced", "Performance" })
+        {
+            var values = Profile(profile, host.Item1, host.Item2);
+            if (values.Memory > host.Item1 / 2 || values.Cores > Math.Max(1, host.Item2 - 1) || values.Memory < 2048) throw new Exception("Resource preset exceeds host budget");
+        }
+        s.VirtioDisk = true; s.VirtioNetwork = true; s.VirtioGraphics = true; s.Sound = false;
+        var optimized = Arguments(s, "guest.qcow2", false);
+        if (!optimized.Any(x => x.Contains("if=virtio,format=qcow2,cache=writeback,discard=unmap,detect-zeroes=unmap")) || !optimized.Contains("user,model=virtio-net-pci") || !optimized.Contains("virtio") || optimized.Contains("-audiodev")) throw new Exception("Optional device optimization configuration failed");
+        if (optimized.Any(x => x.Contains("cache=unsafe"))) throw new Exception("Unsafe disk cache configured");
         File.WriteAllText("self-test-passed.txt", "VM argument handling, install/boot selection, acceleration options and embedded icon passed.");
     }
 }
@@ -159,13 +202,19 @@ internal sealed class Launcher : Form
     Process? vm;
     readonly FileStream? diskLock;
     bool busy;
+    readonly ComboBox profiles = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
+    readonly CheckBox optimizeDisk = new() { Text = "Sparse disk / TRIM", AutoSize = true };
+    readonly CheckBox virtioDisk = new() { Text = "VirtIO disk", AutoSize = true };
+    readonly CheckBox virtioNetwork = new() { Text = "VirtIO network", AutoSize = true };
+    readonly CheckBox virtioGraphics = new() { Text = "VirtIO 2D graphics", AutoSize = true };
+    readonly CheckBox sound = new() { Text = "Sound", AutoSize = true };
 
     internal Launcher()
     {
         Text = "ANNIMU-DROID — Android Virtual Machine (experimental)";
         Width = 940; Height = 750; MinimumSize = new Size(880, 650); StartPosition = FormStartPosition.CenterScreen;
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
-        var panel = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 400, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(14), AutoScroll = true };
+        var panel = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 475, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(14), AutoScroll = true };
         var header = new FlowLayoutPanel { AutoSize = true };
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Annimu.Icon")!;
         using var original = Image.FromStream(stream);
@@ -181,6 +230,11 @@ internal sealed class Launcher : Form
         panel.Controls.Add(Row("RAM (MB):", memory, new Label { Text = "CPU cores:", AutoSize = true }, cores));
         panel.Controls.Add(Row("Disk (GB):", diskSize, new Label { Text = "New disks only", AutoSize = true }, state));
         panel.Controls.Add(hardware);
+        profiles.Items.AddRange(new object[] { "Balanced", "Low memory", "Performance" }); profiles.SelectedIndex = 0;
+        panel.Controls.Add(Row("Preset:", profiles, Button("Apply preset", ApplyProfile)));
+        optimizeDisk.Checked = settings.OptimizeDisk; virtioDisk.Checked = settings.VirtioDisk; virtioNetwork.Checked = settings.VirtioNetwork; virtioGraphics.Checked = settings.VirtioGraphics; sound.Checked = settings.Sound;
+        panel.Controls.Add(Row("Devices:", optimizeDisk, virtioDisk, virtioNetwork, virtioGraphics, sound));
+        panel.Controls.Add(new Label { Text = "VirtIO needs Android guest drivers. Keep device choices consistent with the installed guest.", AutoSize = true });
         panel.Controls.Add(Row("", Button("Get QEMU", () => Open("https://www.qemu.org/download/#windows")), Button("Get Android ISO", () => Open("https://www.android-x86.org/download.html")), Button("Enable acceleration…", EnableAcceleration)));
         panel.Controls.Add(Row("", Button("Create disk", async () => await CreateDisk()), Button("Install / Live ISO", async () => await StartVm(true)), Button("Start Android", async () => await StartVm(false)), Button("Shut down", RequestShutdown), Button("Force stop…", StopVm)));
         panel.Controls.Add(Row("", Button("Diagnostics", async () => await Diagnostics()), Button("Open VM folder", () => Open(Program.Home)), Button("Install shortcut", InstallShortcut), Button("Setup guide", () => Open("https://github.com/ANNIX-AMMU/ANNIMU-DROID/blob/main/windows/README.md"))));
@@ -221,7 +275,15 @@ internal sealed class Launcher : Form
     void Save()
     {
         settings.Qemu = qemu.Text.Trim(); settings.Iso = iso.Text.Trim(); settings.Memory = (int)memory.Value; settings.Cores = (int)cores.Value; settings.Hardware = hardware.Checked; settings.DiskGB = (int)diskSize.Value;
+        settings.OptimizeDisk = optimizeDisk.Checked; settings.VirtioDisk = virtioDisk.Checked; settings.VirtioNetwork = virtioNetwork.Checked; settings.VirtioGraphics = virtioGraphics.Checked; settings.Sound = sound.Checked;
         Program.Save(settings);
+    }
+    void ApplyProfile()
+    {
+        if (busy || vm is { HasExited: false }) throw new IOException("Stop the VM before applying a resource preset.");
+        var values = Program.Profile(profiles.SelectedItem?.ToString() ?? "Balanced", Program.HostMemoryMB(), Environment.ProcessorCount);
+        memory.Value = values.Memory; cores.Value = values.Cores; settings.TranslationCacheMB = values.Cache;
+        Save(); Append("Applied " + profiles.SelectedItem + ": " + values.Memory + " MB RAM, " + values.Cores + " cores, " + values.Cache + " MB software translation cache. Takes effect on next launch.");
     }
     void CheckQemu()
     {
@@ -268,6 +330,13 @@ internal sealed class Launcher : Form
         if (installer) Program.ValidateImage(settings.Iso, true);
         string displays = await Program.Capture(settings.Qemu, "-display", "help");
         settings.Display = displays.Split('\n').Any(x => x.Trim().Split(' ')[0] == "sdl") ? "sdl" : displays.Split('\n').Any(x => x.Trim().Split(' ')[0] == "gtk") ? "gtk" : throw new IOException("This QEMU build has no SDL or GTK desktop display. Install the full Windows QEMU package.");
+        if (settings.VirtioDisk || settings.VirtioNetwork || settings.VirtioGraphics)
+        {
+            string devices = await Program.Capture(settings.Qemu, "-device", "help");
+            foreach (string device in new[] { settings.VirtioDisk ? "virtio-blk-pci" : "", settings.VirtioNetwork ? "virtio-net-pci" : "", settings.VirtioGraphics ? "virtio-vga" : "" })
+                if (device != "" && !devices.Contains(device, StringComparison.Ordinal)) throw new IOException("This QEMU build lacks " + device + ". Disable the corresponding VirtIO option.");
+        }
+        Append("Launch resources: " + settings.Memory + " MB, " + settings.Cores + " cores; " + (settings.Hardware ? "WHPX" : "TCG cache " + settings.TranslationCacheMB + " MB") + ".");
         qmpReady = false;
         vm?.Dispose();
         vm = new Process { StartInfo = Program.ProcessInfo(settings.Qemu, Program.Arguments(settings, Program.Disk, installer)), EnableRaisingEvents = true };
@@ -317,7 +386,7 @@ internal sealed class Launcher : Form
         try
         {
             CheckQemu();
-            Append("Windows: " + Environment.OSVersion.VersionString + "; CPU: " + RuntimeInformation.OSArchitecture);
+            Append("Windows: " + Environment.OSVersion.VersionString + "; CPU: " + RuntimeInformation.OSArchitecture + "; logical processors: " + Environment.ProcessorCount + "; physical RAM: " + Program.HostMemoryMB() + " MB");
             Append(await Program.Capture(settings.Qemu, "--version"));
             Append(await Program.Capture(settings.Qemu, "-accel", "help"));
             Append(await Program.Capture(settings.Qemu, "-display", "help"));
