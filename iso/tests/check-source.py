@@ -26,4 +26,5 @@ assert init.index('case "$fstype"') < init.index('waydroid init') < init.index('
 # Weston allows repeated [launcher] sections, so don't use ConfigParser here.
 weston = (root / "iso/config/includes.chroot/etc/xdg/weston/weston.ini").read_text()
 assert "[autolaunch]" in weston and "annimu-session" in weston
+subprocess.run(["python3", str(root / "iso/tests/test-builder-output.py")], check=True)
 print("PASS: Python/shell/TOML syntax, ShellCheck and initialization storage gate")

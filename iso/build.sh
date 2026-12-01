@@ -8,14 +8,31 @@ if [[ ${1:-} != --inside ]]; then
         echo 'Commit source changes before building an ISO with a source-commit identity.' >&2; exit 1;
     }
     command -v docker >/dev/null || { echo 'Install Docker, then run iso/build.sh again.' >&2; exit 1; }
+    # Create the bind mount as the caller, not implicitly as Docker's root user.
+    mkdir -p "$repo/dist"
     # Build trusted source only: live-build needs mounts and loop devices.
     exec docker run --rm --privileged --platform linux/amd64 \
+        -e ANNIMU_OUTPUT_UID="$(id -u)" -e ANNIMU_OUTPUT_GID="$(id -g)" \
         -v "$repo:/source:ro" -v "$repo/dist:/out" \
         "$BUILDER_IMAGE" bash /source/iso/build.sh --inside
 fi
 [[ $EUID == 0 && $(dpkg --print-architecture) == amd64 && -f /.dockerenv && $repo == /source ]] || {
     echo 'Internal build mode requires the privileged builder container.' >&2; exit 1;
 }
+[[ ${ANNIMU_OUTPUT_UID:-} =~ ^[0-9]+$ && ${ANNIMU_OUTPUT_GID:-} =~ ^[0-9]+$ ]] || {
+    echo 'The builder requires the invoking user output UID/GID.' >&2; exit 1;
+}
+restore_output_owner() {
+    local status=$?
+    trap - EXIT
+    # Keep logs and artifacts writable on the host, including after a failed build.
+    if ! chown -R --no-dereference "$ANNIMU_OUTPUT_UID:$ANNIMU_OUTPUT_GID" /out; then
+        echo 'Could not restore ISO output ownership.' >&2
+        if (( status == 0 )); then status=1; fi
+    fi
+    exit "$status"
+}
+trap restore_output_owner EXIT
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 TZ=UTC
 mirror="http://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT"
 security="http://snapshot.debian.org/archive/debian-security/$DEBIAN_SNAPSHOT"

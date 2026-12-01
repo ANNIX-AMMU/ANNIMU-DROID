@@ -27,6 +27,9 @@ bash iso/build.sh
 ```
 
 The container needs `--privileged` for live-build mounts and loop devices.
+The launcher creates `dist` as the calling user and restores ownership of output
+files on container exit, so the host can write boot-test logs after the root build.
+This also applies to diagnostics from failed builds.
 `iso/inputs.lock` pins the amd64 builder digest and Debian/backports/security
 snapshot date. APT continues to verify archive signatures; only historical
 metadata expiration is disabled. No third-party shell repository installer is
