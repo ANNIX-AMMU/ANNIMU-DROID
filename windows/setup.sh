@@ -37,5 +37,5 @@ gpg --show-keys "$key" >/dev/null
 install -m 644 "$key" /usr/share/keyrings/annimu-waydroid.gpg
 printf '%s\n' 'deb [signed-by=/usr/share/keyrings/annimu-waydroid.gpg] https://repo.waydro.id/ noble main' > /etc/apt/sources.list.d/annimu-waydroid.list
 apt-get update
-apt-get install -y "$package"
+apt-get install -y dbus-user-session "$package"
 echo 'ANNIMU-DROID host installed. Next check Binder, then initialize Android.'

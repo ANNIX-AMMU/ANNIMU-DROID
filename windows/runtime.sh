@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 mode=${1:-check}
+if [[ $EUID != 0 ]]; then
+    bus="/run/user/$(id -u)/bus"
+    if [[ -S $bus ]]; then export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"; fi
+fi
 check_binder() {
     if ! grep -qw binder /proc/filesystems; then
         if [[ $EUID == 0 ]]; then modprobe binder_linux 2>/dev/null || true; fi
@@ -47,6 +51,9 @@ start)
         export WAYLAND_DISPLAY=wayland-0
     fi
     [[ -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ]] || { echo 'WSLg Wayland socket missing. Update WSL and restart.'; exit 1; }
+    [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] || {
+        echo 'User D-Bus is missing. Run host setup, restart WSL, and complete an Ubuntu user login first.'; exit 1;
+    }
     exec waydroid show-full-ui
     ;;
 stop) exec waydroid session stop ;;

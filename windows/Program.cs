@@ -13,7 +13,7 @@ internal static class Program
     static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ANNIMU-DROID");
     static readonly string Config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".wslconfig");
     static readonly string StatePath = Path.Combine(Home, "kernel-state.json");
-    static readonly Assembly Assembly = Assembly.GetExecutingAssembly();
+    static readonly Assembly AppAssembly = Assembly.GetExecutingAssembly();
     static readonly UTF8Encoding Utf8 = new(false);
 
     static int Main(string[] args)
@@ -127,14 +127,14 @@ internal static class Program
     {
         foreach (string name in new[] { "setup.sh", "kernel.sh", "runtime.sh" })
         {
-            string resource = Assembly.GetManifestResourceNames().Single(x => x.EndsWith("." + name, StringComparison.Ordinal));
-            using var input = Assembly.GetManifestResourceStream(resource)!;
+            string resource = AppAssembly.GetManifestResourceNames().Single(x => x.EndsWith("." + name, StringComparison.Ordinal));
+            using var input = AppAssembly.GetManifestResourceStream(resource)!;
             using var output = File.Create(Path.Combine(Home, name));
             input.CopyTo(output);
         }
         foreach (var pair in new[] { ("Annimu.Package", "waydroid.deb"), ("Annimu.SourceCommit", "SOURCE_COMMIT.txt"), ("Annimu.License", "LICENSE") })
         {
-            using var input = Assembly.GetManifestResourceStream(pair.Item1) ?? throw new IOException("Missing build payload: " + pair.Item1);
+            using var input = AppAssembly.GetManifestResourceStream(pair.Item1) ?? throw new IOException("Missing build payload: " + pair.Item1);
             using var output = File.Create(Path.Combine(Home, pair.Item2));
             input.CopyTo(output);
         }
@@ -221,18 +221,18 @@ internal static class Program
         }
         foreach (string name in new[] { "Annimu.Package", "Annimu.SourceCommit", "Annimu.License" })
         {
-            using var stream = Assembly.GetManifestResourceStream(name) ?? throw new Exception("Missing " + name);
+            using var stream = AppAssembly.GetManifestResourceStream(name) ?? throw new Exception("Missing " + name);
             if (stream.Length == 0) throw new Exception("Empty " + name);
         }
-        using (var package = Assembly.GetManifestResourceStream("Annimu.Package")!)
+        using (var package = AppAssembly.GetManifestResourceStream("Annimu.Package")!)
         {
             byte[] header = new byte[8]; package.ReadExactly(header);
             if (Encoding.ASCII.GetString(header) != "!<arch>\n") throw new Exception("Invalid embedded Debian archive");
         }
         foreach (string name in new[] { "setup.sh", "kernel.sh", "runtime.sh" })
         {
-            string resource = Assembly.GetManifestResourceNames().Single(x => x.EndsWith("." + name));
-            using var reader = new StreamReader(Assembly.GetManifestResourceStream(resource)!);
+            string resource = AppAssembly.GetManifestResourceNames().Single(x => x.EndsWith("." + name));
+            using var reader = new StreamReader(AppAssembly.GetManifestResourceStream(resource)!);
             if (reader.ReadToEnd().Contains('\r')) throw new Exception("CRLF shell script: " + name);
         }
         Console.WriteLine("Self-test passed: embedded package/scripts, config preservation, duplicate keys and rollback guards.");
