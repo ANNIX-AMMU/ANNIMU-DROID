@@ -1,4 +1,4 @@
-# ANNIMU-DROID Windows x64 VM — experimental 0.2.0
+# ANNIMU-DROID Windows x64 VM — experimental 0.2.1
 
 A native Windows GUI with the original project icon that runs a separate Android x64 virtual machine using QEMU. This replaces the Windows WSL2 launcher. It does not use WSL, Ubuntu, Binder host drivers, or the Linux Waydroid host package. Linux .deb builds continue separately. The Windows guest is the Android OS supplied by your ISO, rather than the Waydroid container image.
 
@@ -8,7 +8,7 @@ A native Windows GUI with the original project icon that runs a separate Android
 - A complete QEMU Windows x64 installation including qemu-system-x86_64.exe, qemu-img.exe, firmware, DLLs and SDL display support. Download using https://www.qemu.org/download/#windows and install the full package. QEMU is a separate runtime dependency, not embedded in this executable.
 - A compatible bootable Android x64 PC ISO, such as Android-x86 from https://www.android-x86.org/download.html. Neither Android nor Google apps are bundled. Android-x86 9.0-r2 is an older Android 9 distribution; do not confuse it with a modern Android security release. Other Android PC images need their own compatibility testing and licenses.
 - Hardware virtualization enabled in firmware and Windows Hypervisor Platform enabled for accelerated mode. The app's Enable acceleration button invokes Windows DISM with elevation; restart Windows if required. Software mode uses QEMU TCG and is substantially slower.
-- Sufficient RAM for Windows plus the guest (default guest RAM 4096 MB) and storage for an expandable 32 GB virtual disk.
+- Sufficient RAM for Windows plus the guest (default guest RAM 4096 MB) and storage for an expandable virtual disk (8–256 GB, default 32 GB).
 
 ## First run
 
@@ -16,7 +16,7 @@ A native Windows GUI with the original project icon that runs a separate Android
 2. Install QEMU and select qemu-system-x86_64.exe using Browse. The default path is C:\Program Files\qemu. Keep its firmware and dependency DLLs in their installed locations.
 3. Download a compatible x64 Android ISO from its publisher and choose it using Browse.
 4. Select the RAM/core settings and acceleration mode. Enable Windows Hypervisor Platform and restart Windows if using hardware acceleration.
-5. Click Create 32 GB disk. The sparse qcow2 disk lives at %LOCALAPPDATA%\ANNIMU-DROID\VM\android.qcow2. Existing disks are never overwritten.
+5. Choose a disk size and click Create disk. The sparse qcow2 disk lives at %LOCALAPPDATA%\ANNIMU-DROID\VM\android.qcow2. Existing disks are never overwritten.
 6. Click Install / Live ISO. QEMU opens its own display window. In the guest's installer, choose the virtual hard disk, create an appropriate partition, install Android and its BIOS bootloader, then power off. Partitioning affects the virtual disk, not your physical Windows disk. No physical disk passthrough is configured. Android installation is manual and follows the image publisher's instructions.
 7. Click Start Android to boot the installed disk with the ISO detached. Booting the live ISO alone does not install Android to the disk.
 
@@ -26,7 +26,7 @@ The launcher uses the project icon in the executable, window and Start Menu shor
 
 ## Shutdown and data
 
-Shut down using Android's power menu. Stop VM is a confirmed force-stop and can lose unsaved guest data. The launcher asks before force-stopping a running VM on exit. QEMU disk locking and a launcher mutex prevent simultaneous writes to the same disk.
+Use Shut down to send an ACPI power-button request, or shut down using Android's power menu. Some images show a power menu instead of powering off automatically. Force stop is a confirmed force-stop and can lose unsaved guest data. The launcher asks before force-stopping a running VM on exit. QEMU disk locking and a launcher mutex prevent simultaneous writes to the same disk.
 
 Settings and vm.log are stored beside the qcow2 disk. To back up Android, shut down the VM and copy android.qcow2. To uninstall, remove the shortcut and launcher after backing up your VM; deleting android.qcow2 deletes guest apps and data. QEMU can be removed separately through Windows installed apps.
 
@@ -37,3 +37,7 @@ The old WSL distribution and .wslconfig are not changed by this version. If you 
 GitHub Actions builds on Windows Server 2022, verifies x64 PE/GUI metadata, the original icon, VM boot arguments, comma/space path handling and hardware/software mode selection. Windows 10/11 Android boot, sound, networking and graphics require physical-machine testing and remain experimental. The app is unsigned.
 
 QEMU, Android and their license terms are supplied by their respective publishers. The launcher retains this repository's GPL license. No QEMU or Android binaries are redistributed here.
+
+## 0.2.1 reliability updates
+
+QEMU is detected in the saved location, a portable qemu subfolder, Program Files, or PATH. SDL/GTK display capability is checked before launch. Diagnostics reports QEMU version and available acceleration/display backends. New disk creation uses a unique temporary file and promotes it only after success; a failed creation does not leave a broken primary disk. ISO9660 and qcow2 signatures are checked before boot. The shutdown button uses QMP over redirected process pipes, with no network control port. Disk size selection applies to new disks only; it does not resize existing guest storage.

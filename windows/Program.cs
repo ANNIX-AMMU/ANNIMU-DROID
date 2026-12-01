@@ -18,6 +18,8 @@ internal static class Program
         public int Memory { get; set; } = 4096;
         public int Cores { get; set; } = 2;
         public bool Hardware { get; set; } = true;
+        public int DiskGB { get; set; } = 32;
+        public string Display { get; set; } = "sdl";
     }
     [STAThread]
     static int Main(string[] args)
@@ -49,16 +51,51 @@ internal static class Program
         File.WriteAllText(SettingsFile + ".tmp", JsonSerializer.Serialize(s, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(SettingsFile + ".tmp", SettingsFile, true);
     }
+    internal static string FindQemu(string saved)
+    {
+        var candidates = new List<string> { saved, Path.Combine(AppContext.BaseDirectory, "qemu", "qemu-system-x86_64.exe"), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "qemu", "qemu-system-x86_64.exe") };
+        candidates.AddRange((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries).Select(x => Path.Combine(x.Trim('"'), "qemu-system-x86_64.exe")));
+        return candidates.FirstOrDefault(File.Exists) ?? saved;
+    }
+    internal static void ValidateImage(string path, bool iso)
+    {
+        using var file = File.OpenRead(path);
+        if (iso)
+        {
+            if (file.Length < 32774) throw new IOException("The ISO file is incomplete or is not an ISO9660 Android installation image.");
+            file.Position = 32769;
+            byte[] magic = new byte[5]; file.ReadExactly(magic);
+            if (System.Text.Encoding.ASCII.GetString(magic) != "CD001") throw new IOException("Choose an extracted Android x64 .iso file, not a ZIP or a download page.");
+        }
+        else
+        {
+            byte[] magic = new byte[4]; file.ReadExactly(magic);
+            if (!magic.SequenceEqual(new byte[] { 0x51, 0x46, 0x49, 0xfb })) throw new IOException("The VM disk is not a valid qcow2 file. Restore your backup or move the damaged file aside before creating a new disk.");
+        }
+    }
+    internal static async Task<string> Capture(string exe, params string[] args)
+    {
+        using var process = new Process { StartInfo = ProcessInfo(exe, args) };
+        process.Start();
+        Task<string> output = process.StandardOutput.ReadToEndAsync(), error = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        catch (OperationCanceledException) { if (!process.HasExited) process.Kill(true); await process.WaitForExitAsync(); throw new IOException("QEMU did not respond within 15 seconds."); }
+        string text = (await output) + (await error);
+        if (process.ExitCode != 0) throw new IOException("QEMU failed its capability check: " + text);
+        return text;
+    }
     // Commas are QEMU option separators, even when Windows argument quoting is correct.
     internal static string DrivePath(string path) => path.Replace(",", ",,");
     internal static string[] Arguments(Settings s, string disk, bool installer)
     {
+        if (s.Display is not ("sdl" or "gtk")) throw new ArgumentException("Unsupported QEMU display backend.");
         if (s.Memory is < 2048 or > 16384 || s.Cores is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(s));
         var result = new List<string> {
             "-name", "ANNIMU-DROID", "-machine", "pc", "-accel", s.Hardware ? "whpx" : "tcg,thread=multi",
             "-m", s.Memory.ToString(System.Globalization.CultureInfo.InvariantCulture), "-smp", s.Cores.ToString(),
             "-drive", "file=" + DrivePath(disk) + ",if=ide,format=qcow2",
-            "-vga", "std", "-display", "sdl,gl=off", "-nic", "user,model=e1000",
+            "-qmp", "stdio", "-vga", "std", "-display", s.Display + ",gl=off", "-nic", "user,model=e1000",
             "-usb", "-device", "usb-tablet", "-audiodev", "dsound,id=audio0", "-device", "intel-hda", "-device", "hda-duplex,audiodev=audio0",
             "-boot", installer ? "order=d,menu=on" : "order=c,menu=on"
         };
@@ -67,7 +104,7 @@ internal static class Program
     }
     internal static ProcessStartInfo ProcessInfo(string file, IEnumerable<string> args)
     {
-        var info = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = Path.GetDirectoryName(file)! };
+        var info = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, RedirectStandardInput = true, WorkingDirectory = Path.GetDirectoryName(file)! };
         foreach (string arg in args) info.ArgumentList.Add(arg);
         return info;
     }
@@ -88,6 +125,21 @@ internal static class Program
         using var image = Image.FromStream(icon);
         if (image.Width < 32) throw new Exception("Invalid icon");
         if (!File.Exists(Environment.ProcessPath!)) throw new Exception("Executable missing");
+        if (!normal.Contains("-qmp") || !normal.Contains("stdio")) throw new Exception("QMP shutdown channel missing");
+        s.Display = "gtk";
+        if (!Arguments(s, "disk.qcow2", false).Contains("gtk,gl=off")) throw new Exception("GTK fallback missing");
+        string sample = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".img");
+        try
+        {
+            File.WriteAllBytes(sample, new byte[] { 0x51, 0x46, 0x49, 0xfb }); ValidateImage(sample, false);
+            var isoBytes = new byte[40000]; System.Text.Encoding.ASCII.GetBytes("CD001").CopyTo(isoBytes, 32769);
+            File.WriteAllBytes(sample, isoBytes); ValidateImage(sample, true);
+            File.WriteAllText(sample, "<html>not an Android image</html>");
+            bool rejected = false;
+            try { ValidateImage(sample, true); } catch (IOException) { rejected = true; }
+            if (!rejected) throw new Exception("Invalid ISO accepted");
+        }
+        finally { File.Delete(sample); }
         File.WriteAllText("self-test-passed.txt", "VM argument handling, install/boot selection, acceleration options and embedded icon passed.");
     }
 }
@@ -101,7 +153,9 @@ internal sealed class Launcher : Form
     readonly NumericUpDown cores = new() { Minimum = 1, Maximum = 8, Width = 60 };
     readonly CheckBox hardware = new() { Text = "Hardware acceleration (Windows Hypervisor Platform)", AutoSize = true };
     readonly TextBox log = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill, WordWrap = false };
-    readonly List<Button> locked = new();
+    readonly NumericUpDown diskSize = new() { Minimum = 8, Maximum = 256, Increment = 8, Width = 80 };
+    readonly Label state = new() { Text = "Stopped", AutoSize = true };
+    volatile bool qmpReady;
     Process? vm;
     readonly FileStream? diskLock;
     bool busy;
@@ -121,13 +175,15 @@ internal sealed class Launcher : Form
         panel.Controls.Add(new Label { Text = "Runs an Android x64 guest using QEMU. Linux Waydroid builds remain available separately.", AutoSize = true });
         panel.Controls.Add(Row("QEMU:", qemu, Button("Browse…", () => Browse(qemu, "qemu-system-x86_64.exe|qemu-system-x86_64.exe"))));
         panel.Controls.Add(Row("Android ISO:", iso, Button("Browse…", () => Browse(iso, "Android installation image (*.iso)|*.iso"))));
-        qemu.Text = settings.Qemu; iso.Text = settings.Iso;
+        qemu.Text = Program.FindQemu(settings.Qemu); iso.Text = settings.Iso;
+        diskSize.Value = Math.Clamp(settings.DiskGB, 8, 256);
         memory.Value = Math.Clamp(settings.Memory, 2048, 16384); cores.Value = Math.Clamp(settings.Cores, 1, 8); hardware.Checked = settings.Hardware;
         panel.Controls.Add(Row("RAM (MB):", memory, new Label { Text = "CPU cores:", AutoSize = true }, cores));
+        panel.Controls.Add(Row("Disk (GB):", diskSize, new Label { Text = "New disks only", AutoSize = true }, state));
         panel.Controls.Add(hardware);
         panel.Controls.Add(Row("", Button("Get QEMU", () => Open("https://www.qemu.org/download/#windows")), Button("Get Android ISO", () => Open("https://www.android-x86.org/download.html")), Button("Enable acceleration…", EnableAcceleration)));
-        panel.Controls.Add(Row("", Button("Create 32 GB disk", async () => await CreateDisk()), Button("Install / Live ISO", () => StartVm(true)), Button("Start Android", () => StartVm(false)), Button("Stop VM…", StopVm)));
-        panel.Controls.Add(Row("", Button("Open VM folder", () => Open(Program.Home)), Button("Install shortcut", InstallShortcut), Button("Setup guide", () => Open("https://github.com/ANNIX-AMMU/ANNIMU-DROID/blob/main/windows/README.md"))));
+        panel.Controls.Add(Row("", Button("Create disk", async () => await CreateDisk()), Button("Install / Live ISO", async () => await StartVm(true)), Button("Start Android", async () => await StartVm(false)), Button("Shut down", RequestShutdown), Button("Force stop…", StopVm)));
+        panel.Controls.Add(Row("", Button("Diagnostics", async () => await Diagnostics()), Button("Open VM folder", () => Open(Program.Home)), Button("Install shortcut", InstallShortcut), Button("Setup guide", () => Open("https://github.com/ANNIX-AMMU/ANNIMU-DROID/blob/main/windows/README.md"))));
         panel.Controls.Add(new Label { Text = "Guest installation is manual. Shut down Android from its power menu to save data safely.", AutoSize = true });
         Controls.Add(log); Controls.Add(panel);
         FormClosing += Closing;
@@ -146,7 +202,7 @@ internal sealed class Launcher : Form
     {
         var button = new Button { Text = text, AutoSize = true, Height = 30 };
         button.Click += (_, _) => { try { action(); } catch (Exception e) { Error(e); } };
-        locked.Add(button); return button;
+        return button;
     }
     void Error(Exception e) { Append(e.ToString()); MessageBox.Show(this, e.Message, "ANNIMU-DROID", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     void Append(string text)
@@ -164,7 +220,7 @@ internal sealed class Launcher : Form
     }
     void Save()
     {
-        settings.Qemu = qemu.Text.Trim(); settings.Iso = iso.Text.Trim(); settings.Memory = (int)memory.Value; settings.Cores = (int)cores.Value; settings.Hardware = hardware.Checked;
+        settings.Qemu = qemu.Text.Trim(); settings.Iso = iso.Text.Trim(); settings.Memory = (int)memory.Value; settings.Cores = (int)cores.Value; settings.Hardware = hardware.Checked; settings.DiskGB = (int)diskSize.Value;
         Program.Save(settings);
     }
     void CheckQemu()
@@ -174,36 +230,100 @@ internal sealed class Launcher : Form
     }
     async Task CreateDisk()
     {
+        if (busy || vm is { HasExited: false }) { Error(new IOException("Stop the VM before creating storage.")); return; }
         try
         {
-            if (busy || vm is { HasExited: false }) throw new IOException("Stop the VM before creating storage.");
             CheckQemu();
             if (File.Exists(Program.Disk)) throw new IOException("The VM disk already exists and will be preserved.");
             string imageTool = Path.Combine(Path.GetDirectoryName(settings.Qemu)!, "qemu-img.exe");
             if (!File.Exists(imageTool)) throw new IOException("qemu-img.exe is missing beside QEMU. Install the complete Windows QEMU distribution.");
-            busy = true;
-            using var p = new Process { StartInfo = Program.ProcessInfo(imageTool, new[] { "create", "-f", "qcow2", Program.Disk, "32G" }) };
-            p.Start();
-            Task<string> stdout = p.StandardOutput.ReadToEndAsync(), stderr = p.StandardError.ReadToEndAsync();
-            await p.WaitForExitAsync(); Append(await stdout); Append(await stderr);
-            if (p.ExitCode != 0) throw new IOException("QEMU could not create the virtual disk. Check the log.");
-            Append("Created a sparse 32 GB virtual disk. Existing guest disks are never overwritten.");
+            busy = true; state.Text = "Creating disk…";
+            string pending = Path.Combine(Program.Home, "creating-" + Guid.NewGuid() + ".qcow2");
+            try
+            {
+                using var p = new Process { StartInfo = Program.ProcessInfo(imageTool, new[] { "create", "-f", "qcow2", pending, settings.DiskGB + "G" }) };
+                p.Start();
+                Task<string> stdout = p.StandardOutput.ReadToEndAsync(), stderr = p.StandardError.ReadToEndAsync();
+                await p.WaitForExitAsync(); Append(await stdout); Append(await stderr);
+                if (p.ExitCode != 0) throw new IOException("QEMU could not create the virtual disk. Check the log.");
+                Program.ValidateImage(pending, false);
+                File.Move(pending, Program.Disk, false);
+                Append("Created a sparse " + settings.DiskGB + " GB virtual disk. Existing guest disks are never overwritten.");
+            }
+            finally { if (File.Exists(pending)) File.Delete(pending); }
         }
         catch (Exception e) { Error(e); }
-        finally { busy = false; }
+        finally { busy = false; state.Text = "Stopped"; }
     }
-    void StartVm(bool installer)
+    async Task StartVm(bool installer)
     {
-        if (busy || vm is { HasExited: false }) throw new IOException("The virtual machine is already running or storage is busy.");
+        if (busy || vm is { HasExited: false }) { Error(new IOException("The VM is already running or storage is busy.")); return; }
+        busy = true; state.Text = "Checking runtime…";
+        try
+        {
         CheckQemu();
         if (!File.Exists(Program.Disk)) throw new IOException("Create the virtual disk first.");
         if (installer && !File.Exists(settings.Iso)) throw new IOException("Choose an Android x64 ISO first.");
+        Program.ValidateImage(Program.Disk, false);
+        if (installer) Program.ValidateImage(settings.Iso, true);
+        string displays = await Program.Capture(settings.Qemu, "-display", "help");
+        settings.Display = displays.Split('\n').Any(x => x.Trim().Split(' ')[0] == "sdl") ? "sdl" : displays.Split('\n').Any(x => x.Trim().Split(' ')[0] == "gtk") ? "gtk" : throw new IOException("This QEMU build has no SDL or GTK desktop display. Install the full Windows QEMU package.");
+        qmpReady = false;
         vm?.Dispose();
         vm = new Process { StartInfo = Program.ProcessInfo(settings.Qemu, Program.Arguments(settings, Program.Disk, installer)), EnableRaisingEvents = true };
-        vm.OutputDataReceived += (_, e) => { if (e.Data is not null) Append(e.Data); };
+        vm.OutputDataReceived += (sender, e) =>
+        {
+            if (e.Data is null) return;
+            try
+            {
+                using var message = JsonDocument.Parse(e.Data);
+                if (message.RootElement.TryGetProperty("QMP", out _))
+                {
+                    ((Process)sender!).StandardInput.WriteLine("{\"execute\":\"qmp_capabilities\",\"id\":\"annimu-capabilities\"}");
+                    ((Process)sender!).StandardInput.Flush();
+                }
+                else if (message.RootElement.TryGetProperty("id", out var id) && id.GetString() == "annimu-capabilities" && message.RootElement.TryGetProperty("return", out _))
+                {
+                    qmpReady = true;
+                }
+            }
+            catch (Exception error) when (error is JsonException or IOException or InvalidOperationException) { }
+            Append(e.Data);
+        };
         vm.ErrorDataReceived += (_, e) => { if (e.Data is not null) Append(e.Data); };
-        vm.Exited += (sender, _) => { var process = (Process)sender!; Append("VM exited with code " + process.ExitCode + ". If acceleration failed, enable HypervisorPlatform and restart Windows, or try software mode."); };
-        vm.Start(); vm.BeginOutputReadLine(); vm.BeginErrorReadLine(); Append(installer ? "Starting Android ISO installer/live environment…" : "Starting installed Android from its virtual disk…");
+        vm.Exited += (sender, _) => { var process = (Process)sender!;
+            int code;
+            try { code = process.ExitCode; } catch (InvalidOperationException) { return; }
+            qmpReady = false;
+            if (!IsDisposed && IsHandleCreated)
+            {
+                try { BeginInvoke((Action)(() => state.Text = "Stopped")); } catch (InvalidOperationException) { }
+            }
+            Append("VM exited with code " + code + ". If acceleration failed, enable HypervisorPlatform and restart Windows, or try software mode."); };
+        vm.Start(); vm.BeginOutputReadLine(); vm.BeginErrorReadLine(); state.Text = "Running"; Append(installer ? "Starting Android ISO installer/live environment…" : "Starting installed Android from its virtual disk…");
+        }
+        catch (Exception e) { state.Text = "Start failed"; Error(e); }
+        finally { busy = false; }
+    }
+    void RequestShutdown()
+    {
+        if (vm is not { HasExited: false }) { Append("The VM is stopped."); return; }
+        if (!qmpReady) throw new IOException("The VM control channel is not ready. Wait briefly and try again.");
+        vm.StandardInput.WriteLine("{\"execute\":\"system_powerdown\"}"); vm.StandardInput.Flush();
+        Append("Requested guest power-down. Android may show its power menu; wait for shutdown before closing the launcher.");
+    }
+    async Task Diagnostics()
+    {
+        try
+        {
+            CheckQemu();
+            Append("Windows: " + Environment.OSVersion.VersionString + "; CPU: " + RuntimeInformation.OSArchitecture);
+            Append(await Program.Capture(settings.Qemu, "--version"));
+            Append(await Program.Capture(settings.Qemu, "-accel", "help"));
+            Append(await Program.Capture(settings.Qemu, "-display", "help"));
+            Append("Diagnostics describe compiled capabilities; they do not prove WHPX is enabled or Android can boot.");
+        }
+        catch (Exception e) { Error(e); }
     }
     void StopVm()
     {
