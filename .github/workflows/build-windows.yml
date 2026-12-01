@@ -1,18 +1,12 @@
-name: Build ANNIMU-DROID Windows x64 experimental
+name: Build ANNIMU-DROID Windows x64 VM
 
 on:
   push:
     branches: [main]
     paths:
       - 'windows/**'
+      - 'data/AppIcon.png'
       - '.github/workflows/build-windows.yml'
-      - 'waydroid.py'
-      - 'tools/**'
-      - 'data/**'
-      - 'debian/**'
-      - 'Makefile'
-      - 'dbus/**'
-      - 'systemd/**'
       - 'LICENSE'
   pull_request:
     branches: [main]
@@ -26,74 +20,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  package:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Check setup scripts
-        run: |
-          for script in windows/*.sh; do bash -n "$script"; done
-          shellcheck windows/setup.sh windows/kernel.sh windows/runtime.sh
-      - name: Build Linux host payload
-        env:
-          DEBFULLNAME: ANNIMU-DROID maintainers
-          DEBEMAIL: noreply@users.noreply.github.com
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends build-essential debhelper dh-python dh-apparmor devscripts dpkg-dev
-          version="$(dpkg-parsechangelog --show-field Version)+annimu.windows.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
-          dch --newversion "$version" --distribution noble "ANNIMU-DROID experimental Windows WSL2 host payload."
-          dpkg-buildpackage --build=binary --no-sign
-          mkdir -p windows/payload
-          packages=(../waydroid_*_all.deb)
-          test "${#packages[@]}" -eq 1
-          dpkg-deb --info "${packages[0]}"
-          cp "${packages[0]}" windows/payload/waydroid.deb
-          printf '%s\n' "$GITHUB_SHA" > windows/payload/SOURCE_COMMIT.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-host-payload
-          path: windows/payload/
-          if-no-files-found: error
-          retention-days: 7
-
   windows:
-    needs: package
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-host-payload
-          path: windows/payload
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Publish self-contained x64 executable
-        run: dotnet publish windows/ANNIMU-DROID.csproj -c Release -r win-x64 --self-contained true -o dist
-      - name: Check executable and embedded payload
+      - name: Create Windows icon from the original app icon
         shell: pwsh
         run: |
-          & ./dist/ANNIMU-DROID-Windows-x64.exe --self-test
-          if ($LASTEXITCODE -ne 0) { throw 'Launcher self-test failed' }
+          Add-Type -AssemblyName System.Drawing
+          Add-Type 'using System; using System.Runtime.InteropServices; public static class IconHandle { [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr handle); }'
+          New-Item -ItemType Directory -Force windows/payload | Out-Null
+          $source = [Drawing.Image]::FromFile((Resolve-Path data/AppIcon.png))
+          $bitmap = [Drawing.Bitmap]::new($source, [Drawing.Size]::new(256,256))
+          $handle = $bitmap.GetHicon()
+          $icon = [Drawing.Icon]::FromHandle($handle)
+          $file = [IO.File]::Create((Join-Path (Get-Location) windows/payload/AppIcon.ico))
+          try { $icon.Save($file) } finally { $file.Dispose(); $icon.Dispose(); [IconHandle]::DestroyIcon($handle) | Out-Null; $bitmap.Dispose(); $source.Dispose() }
+      - name: Publish native Windows GUI
+        run: dotnet publish windows/ANNIMU-DROID.csproj -c Release -r win-x64 --self-contained true -o dist
+      - name: Test launcher, icon and x64 executable
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $process = Start-Process -FilePath (Resolve-Path dist/ANNIMU-DROID-Windows-x64.exe) -ArgumentList '--self-test' -WorkingDirectory (Get-Location) -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            if (Test-Path self-test-error.txt) { Get-Content self-test-error.txt }
+            throw 'VM launcher self-test failed'
+          }
+          Get-Content self-test-passed.txt
           $exe = [IO.File]::ReadAllBytes((Resolve-Path dist/ANNIMU-DROID-Windows-x64.exe))
           $pe = [BitConverter]::ToInt32($exe, 0x3c)
           if ([BitConverter]::ToUInt16($exe, $pe + 4) -ne 0x8664) { throw 'Executable is not AMD64' }
+          if ([BitConverter]::ToUInt16($exe, $pe + 24 + 68) -ne 2) { throw 'Executable is not a native Windows GUI application' }
+          $icon = [Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path dist/ANNIMU-DROID-Windows-x64.exe))
+          if ($null -eq $icon) { throw 'Application icon missing' }; $icon.Dispose()
           Copy-Item windows/README.md dist/README-WINDOWS.md
           Copy-Item LICENSE dist/LICENSE
-          Copy-Item windows/payload/SOURCE_COMMIT.txt dist/SOURCE_COMMIT.txt
+          $env:GITHUB_SHA | Set-Content dist/SOURCE_COMMIT.txt -Encoding ascii
           Get-ChildItem dist -Filter *.pdb | Remove-Item
           $hash = (Get-FileHash dist/ANNIMU-DROID-Windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ANNIMU-DROID-Windows-x64.exe" | Set-Content dist/SHA256SUMS -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: ANNIMU-DROID-Windows-x64-Experimental-${{ github.run_number }}-${{ github.run_attempt }}
+          name: ANNIMU-DROID-Windows-x64-VM-${{ github.run_number }}-${{ github.run_attempt }}
           path: dist/
           if-no-files-found: error
           retention-days: 30
