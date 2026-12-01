@@ -1,7 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
+    <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
@@ -9,13 +10,11 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ANNIMU-DROID-Windows-x64</AssemblyName>
-    <Version>0.1.0</Version>
-    <Company>ANNIMU-DROID community fork</Company>
+    <ApplicationIcon>payload/AppIcon.ico</ApplicationIcon>
+    <Version>0.2.0</Version>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="*.sh" />
-    <EmbeddedResource Include="payload/waydroid.deb" LogicalName="Annimu.Package" />
-    <EmbeddedResource Include="payload/SOURCE_COMMIT.txt" LogicalName="Annimu.SourceCommit" />
+    <EmbeddedResource Include="../data/AppIcon.png" LogicalName="Annimu.Icon" />
     <EmbeddedResource Include="../LICENSE" LogicalName="Annimu.License" />
   </ItemGroup>
 </Project>

@@ -2,240 +2,234 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
+using System.Drawing;
+using System.Windows.Forms;
 
 internal static class Program
 {
-    const string Distro = "Ubuntu-24.04";
-    static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ANNIMU-DROID");
-    static readonly string Config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".wslconfig");
-    static readonly string StatePath = Path.Combine(Home, "kernel-state.json");
-    static readonly Assembly AppAssembly = Assembly.GetExecutingAssembly();
-    static readonly UTF8Encoding Utf8 = new(false);
-
+    internal static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ANNIMU-DROID", "VM");
+    internal static readonly string Disk = Path.Combine(Home, "android.qcow2");
+    internal static readonly string SettingsFile = Path.Combine(Home, "settings.json");
+    internal sealed class Settings
+    {
+        public string Qemu { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "qemu", "qemu-system-x86_64.exe");
+        public string Iso { get; set; } = "";
+        public int Memory { get; set; } = 4096;
+        public int Cores { get; set; } = 2;
+        public bool Hardware { get; set; } = true;
+    }
+    [STAThread]
     static int Main(string[] args)
+    {
+        if (args.Contains("--self-test"))
+        {
+            try { SelfTest(); return 0; }
+            catch (Exception e) { File.WriteAllText("self-test-error.txt", e.ToString()); return 1; }
+        }
+        ApplicationConfiguration.Initialize();
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) || RuntimeInformation.OSArchitecture != Architecture.X64)
+        {
+            MessageBox.Show("Windows 10 version 2004+ or Windows 11 on an Intel/AMD x64 PC is required.", "ANNIMU-DROID"); return 1;
+        }
+        using var singleton = new Mutex(true, @"Local\ANNIMU-DROID-VM-Launcher", out bool created);
+        if (!created) { MessageBox.Show("ANNIMU-DROID is already open."); return 1; }
+        Directory.CreateDirectory(Home);
+        Application.Run(new Launcher());
+        return 0;
+    }
+    internal static Settings Load()
+    {
+        if (!File.Exists(SettingsFile)) return new();
+        try { return JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsFile)) ?? new(); }
+        catch (Exception e) when (e is JsonException or IOException) { MessageBox.Show("Saved settings could not be loaded. Your VM disk is unchanged.\n" + e.Message); return new(); }
+    }
+    internal static void Save(Settings s)
+    {
+        File.WriteAllText(SettingsFile + ".tmp", JsonSerializer.Serialize(s, new JsonSerializerOptions { WriteIndented = true }));
+        File.Move(SettingsFile + ".tmp", SettingsFile, true);
+    }
+    // Commas are QEMU option separators, even when Windows argument quoting is correct.
+    internal static string DrivePath(string path) => path.Replace(",", ",,");
+    internal static string[] Arguments(Settings s, string disk, bool installer)
+    {
+        if (s.Memory is < 2048 or > 16384 || s.Cores is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(s));
+        var result = new List<string> {
+            "-name", "ANNIMU-DROID", "-machine", "pc", "-accel", s.Hardware ? "whpx" : "tcg,thread=multi",
+            "-m", s.Memory.ToString(System.Globalization.CultureInfo.InvariantCulture), "-smp", s.Cores.ToString(),
+            "-drive", "file=" + DrivePath(disk) + ",if=ide,format=qcow2",
+            "-vga", "std", "-display", "sdl,gl=off", "-nic", "user,model=e1000",
+            "-usb", "-device", "usb-tablet", "-audiodev", "dsound,id=audio0", "-device", "intel-hda", "-device", "hda-duplex,audiodev=audio0",
+            "-boot", installer ? "order=d,menu=on" : "order=c,menu=on"
+        };
+        if (installer) { if (string.IsNullOrWhiteSpace(s.Iso)) throw new ArgumentException("Choose an Android x64 ISO first."); result.AddRange(new[] { "-cdrom", s.Iso }); }
+        return result.ToArray();
+    }
+    internal static ProcessStartInfo ProcessInfo(string file, IEnumerable<string> args)
+    {
+        var info = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = Path.GetDirectoryName(file)! };
+        foreach (string arg in args) info.ArgumentList.Add(arg);
+        return info;
+    }
+    static void SelfTest()
+    {
+        var s = new Settings { Iso = @"C:\Test User\Android install.iso" };
+        var normal = Arguments(s, @"C:\Test User\disk,1.qcow2", false);
+        var install = Arguments(s, @"C:\Test User\disk,1.qcow2", true);
+        if (normal.Contains("-cdrom") || !install.Contains(s.Iso)) throw new Exception("ISO boot selection failed");
+        if (!normal.Contains(@"file=C:\Test User\disk,,1.qcow2,if=ide,format=qcow2")) throw new Exception("Disk path escaping failed");
+        if (!normal.Contains("whpx")) throw new Exception("WHPX acceleration missing");
+        s.Hardware = false;
+        if (!Arguments(s, "disk.qcow2", false).Contains("tcg,thread=multi")) throw new Exception("Software mode missing");
+        if (normal.Any(x => x.Contains("wsl", StringComparison.OrdinalIgnoreCase))) throw new Exception("Unexpected WSL dependency");
+        var p = ProcessInfo(@"C:\Program Files\qemu\qemu-system-x86_64.exe", install);
+        if (p.UseShellExecute || p.ArgumentList.Count != install.Length) throw new Exception("Unsafe argument handling");
+        using var icon = Assembly.GetExecutingAssembly().GetManifestResourceStream("Annimu.Icon") ?? throw new Exception("Project icon missing");
+        using var image = Image.FromStream(icon);
+        if (image.Width < 32) throw new Exception("Invalid icon");
+        if (!File.Exists(Environment.ProcessPath!)) throw new Exception("Executable missing");
+        File.WriteAllText("self-test-passed.txt", "VM argument handling, install/boot selection, acceleration options and embedded icon passed.");
+    }
+}
+
+internal sealed class Launcher : Form
+{
+    readonly Program.Settings settings = Program.Load();
+    readonly TextBox qemu = new() { Width = 620 };
+    readonly TextBox iso = new() { Width = 620 };
+    readonly NumericUpDown memory = new() { Minimum = 2048, Maximum = 16384, Increment = 512, Width = 100 };
+    readonly NumericUpDown cores = new() { Minimum = 1, Maximum = 8, Width = 60 };
+    readonly CheckBox hardware = new() { Text = "Hardware acceleration (Windows Hypervisor Platform)", AutoSize = true };
+    readonly TextBox log = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill, WordWrap = false };
+    readonly List<Button> locked = new();
+    Process? vm;
+    readonly FileStream? diskLock;
+    bool busy;
+
+    internal Launcher()
+    {
+        Text = "ANNIMU-DROID — Android Virtual Machine (experimental)";
+        Width = 940; Height = 750; MinimumSize = new Size(880, 650); StartPosition = FormStartPosition.CenterScreen;
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
+        var panel = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 400, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(14), AutoScroll = true };
+        var header = new FlowLayoutPanel { AutoSize = true };
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Annimu.Icon")!;
+        using var original = Image.FromStream(stream);
+        header.Controls.Add(new PictureBox { Image = new Bitmap(original), Size = new Size(64, 64), SizeMode = PictureBoxSizeMode.Zoom });
+        header.Controls.Add(new Label { Text = "ANNIMU-DROID\nCommunity fork · Windows x64 VM preview", AutoSize = true, Font = new Font(Font.FontFamily, 14), Padding = new Padding(8) });
+        panel.Controls.Add(header);
+        panel.Controls.Add(new Label { Text = "Runs an Android x64 guest using QEMU. Linux Waydroid builds remain available separately.", AutoSize = true });
+        panel.Controls.Add(Row("QEMU:", qemu, Button("Browse…", () => Browse(qemu, "qemu-system-x86_64.exe|qemu-system-x86_64.exe"))));
+        panel.Controls.Add(Row("Android ISO:", iso, Button("Browse…", () => Browse(iso, "Android installation image (*.iso)|*.iso"))));
+        qemu.Text = settings.Qemu; iso.Text = settings.Iso;
+        memory.Value = Math.Clamp(settings.Memory, 2048, 16384); cores.Value = Math.Clamp(settings.Cores, 1, 8); hardware.Checked = settings.Hardware;
+        panel.Controls.Add(Row("RAM (MB):", memory, new Label { Text = "CPU cores:", AutoSize = true }, cores));
+        panel.Controls.Add(hardware);
+        panel.Controls.Add(Row("", Button("Get QEMU", () => Open("https://www.qemu.org/download/#windows")), Button("Get Android ISO", () => Open("https://www.android-x86.org/download.html")), Button("Enable acceleration…", EnableAcceleration)));
+        panel.Controls.Add(Row("", Button("Create 32 GB disk", async () => await CreateDisk()), Button("Install / Live ISO", () => StartVm(true)), Button("Start Android", () => StartVm(false)), Button("Stop VM…", StopVm)));
+        panel.Controls.Add(Row("", Button("Open VM folder", () => Open(Program.Home)), Button("Install shortcut", InstallShortcut), Button("Setup guide", () => Open("https://github.com/ANNIX-AMMU/ANNIMU-DROID/blob/main/windows/README.md"))));
+        panel.Controls.Add(new Label { Text = "Guest installation is manual. Shut down Android from its power menu to save data safely.", AutoSize = true });
+        Controls.Add(log); Controls.Add(panel);
+        FormClosing += Closing;
+        Append("Choose your installed QEMU executable and a compatible bootable Android x64 ISO.\r\nCreate disk → Install / Live ISO → install Android to the virtual disk → power off → Start Android.\r\nNo Android image or QEMU binaries are bundled.\r\nVM storage: " + Program.Home);
+        // Hold a launcher lock in the user VM directory; QEMU also locks the disk while running.
+        try { diskLock = new FileStream(Path.Combine(Program.Home, "launcher.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException) { throw new IOException("Another launcher is using this VM directory."); }
+    }
+    static FlowLayoutPanel Row(string label, params Control[] controls)
+    {
+        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+        if (label != "") row.Controls.Add(new Label { Text = label, Width = 95, Padding = new Padding(0, 6, 0, 0) });
+        row.Controls.AddRange(controls); return row;
+    }
+    Button Button(string text, Action action)
+    {
+        var button = new Button { Text = text, AutoSize = true, Height = 30 };
+        button.Click += (_, _) => { try { action(); } catch (Exception e) { Error(e); } };
+        locked.Add(button); return button;
+    }
+    void Error(Exception e) { Append(e.ToString()); MessageBox.Show(this, e.Message, "ANNIMU-DROID", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    void Append(string text)
+    {
+        if (IsDisposed || Disposing) return;
+        if (InvokeRequired) { try { BeginInvoke((Action)(() => Append(text))); } catch (InvalidOperationException) { } return; }
+        log.AppendText(text + Environment.NewLine);
+        try { File.AppendAllText(Path.Combine(Program.Home, "vm.log"), DateTimeOffset.Now.ToString("O") + " " + text + Environment.NewLine); } catch (IOException) { }
+    }
+    static void Open(string target) => Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+    void Browse(TextBox box, string filter)
+    {
+        using var dialog = new OpenFileDialog { Filter = filter, CheckFileExists = true };
+        if (dialog.ShowDialog(this) == DialogResult.OK) box.Text = dialog.FileName;
+    }
+    void Save()
+    {
+        settings.Qemu = qemu.Text.Trim(); settings.Iso = iso.Text.Trim(); settings.Memory = (int)memory.Value; settings.Cores = (int)cores.Value; settings.Hardware = hardware.Checked;
+        Program.Save(settings);
+    }
+    void CheckQemu()
+    {
+        Save();
+        if (!File.Exists(settings.Qemu) || !Path.GetFileName(settings.Qemu).Equals("qemu-system-x86_64.exe", StringComparison.OrdinalIgnoreCase)) throw new IOException("Install QEMU for Windows x64, then browse to qemu-system-x86_64.exe.");
+    }
+    async Task CreateDisk()
     {
         try
         {
-            if (args.Contains("--self-test")) return SelfTest();
-            Console.Title = "ANNIMU-DROID Windows x64 — experimental";
-            Console.WriteLine("ANNIMU-DROID 0.1.0 — experimental Windows x64 / WSL2 preview");
-            if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19044) || RuntimeInformation.OSArchitecture != Architecture.X64)
-                throw new InvalidOperationException("Windows 10 build 19044+ or Windows 11 on an x64 PC is required.");
-            Directory.CreateDirectory(Home);
-            Extract();
-            Console.WriteLine("Uses Ubuntu 24.04, WSLg and Android VANILLA. Android boot/graphics are not hardware-tested.");
-            Console.WriteLine("First installation needs internet, virtualization, disk space for Android and optionally a kernel build.");
-            Console.WriteLine("Log: " + Path.Combine(Home, "launcher.log"));
-            while (true)
-            {
-                Console.WriteLine("\n1 Install WSL/Ubuntu (may require Windows restart)\n2 Open Ubuntu to complete first-run user setup\n3 Install/update ANNIMU-DROID host\n4 Check prerequisites\n5 Build Binder kernel (source build, can take hours)\n6 Activate built Binder kernel\n7 Restart all WSL distributions\n8 Initialize Android (large download)\n9 Launch Android\nS Stop Android session\nL Show Android logs\nR Restore previous WSL kernel configuration\nI Install this launcher and Start Menu shortcut\nQ Quit");
-                Console.Write("> ");
-                var choice = Console.ReadLine()?.Trim().ToUpperInvariant();
-                if (choice is null or "Q") return 0;
-                try
-                {
-                    int code = 0;
-                    switch (choice)
-                    {
-                        case "1":
-                            if (Confirm("Install/update the Windows WSL feature and Ubuntu-24.04 using Microsoft's wsl.exe? Windows may request administrator access and a reboot."))
-                            {
-                                var p = Process.Start(new ProcessStartInfo("wsl.exe") { Arguments = "--install -d Ubuntu-24.04 --no-launch", UseShellExecute = true, Verb = "runas" });
-                                p?.WaitForExit();
-                                Console.WriteLine("After any required Windows restart, reopen this launcher and select 2.");
-                            }
-                            break;
-                        case "2": code = Wsl(false, Array.Empty<string>()); break;
-                        case "3":
-                            if (Confirm("Install ANNIMU-DROID and its runtime dependencies in Ubuntu-24.04? This enables systemd, adds the official Waydroid apt repository and replaces any existing Waydroid host package in that distro."))
-                                code = Script(true, "setup.sh", LinuxPath(Path.Combine(Home, "waydroid.deb")));
-                            if (code == 42) Console.WriteLine("Select 7 to restart WSL, then select 3 again.");
-                            break;
-                        case "4": code = Script(true, "runtime.sh", "check"); break;
-                        case "5":
-                            if (Confirm("Download Microsoft's pinned WSL kernel source, install build tools and compile/install kernel modules in Ubuntu-24.04? Allow at least 20 GB of free Linux disk space and several hours. This does not activate the kernel."))
-                                code = Script(true, "kernel.sh", LinuxPath(Path.Combine(Home, "kernel")));
-                            break;
-                        case "6": ActivateKernel(); break;
-                        case "7":
-                            if (Confirm("Stop ALL running WSL distributions, including Docker/other WSL applications? Save your work first.")) code = Run("wsl.exe", "--shutdown");
-                            break;
-                        case "8":
-                            if (Confirm("Download and initialize Android VANILLA using Waydroid's configured image servers? Existing Android data is retained; software rendering is configured for this preview."))
-                                code = Script(true, "runtime.sh", "init");
-                            break;
-                        case "9":
-                            code = Wsl(true, new[] { "systemctl", "start", "waydroid-container" });
-                            if (code == 0) code = Script(false, "runtime.sh", "start");
-                            break;
-                        case "S": code = Script(false, "runtime.sh", "stop"); break;
-                        case "L": code = Script(true, "runtime.sh", "logs"); break;
-                        case "R": RestoreKernel(); break;
-                        case "I": InstallLauncher(); break;
-                        default: Console.WriteLine("Choose one of the listed actions."); break;
-                    }
-                    if (code != 0 && code != 42) Console.WriteLine($"Action failed (exit {code}). Read the output above; check WSL/Ubuntu setup before retrying.");
-                }
-                catch (Exception e) { Report(e); }
-            }
+            if (busy || vm is { HasExited: false }) throw new IOException("Stop the VM before creating storage.");
+            CheckQemu();
+            if (File.Exists(Program.Disk)) throw new IOException("The VM disk already exists and will be preserved.");
+            string imageTool = Path.Combine(Path.GetDirectoryName(settings.Qemu)!, "qemu-img.exe");
+            if (!File.Exists(imageTool)) throw new IOException("qemu-img.exe is missing beside QEMU. Install the complete Windows QEMU distribution.");
+            busy = true;
+            using var p = new Process { StartInfo = Program.ProcessInfo(imageTool, new[] { "create", "-f", "qcow2", Program.Disk, "32G" }) };
+            p.Start();
+            Task<string> stdout = p.StandardOutput.ReadToEndAsync(), stderr = p.StandardError.ReadToEndAsync();
+            await p.WaitForExitAsync(); Append(await stdout); Append(await stderr);
+            if (p.ExitCode != 0) throw new IOException("QEMU could not create the virtual disk. Check the log.");
+            Append("Created a sparse 32 GB virtual disk. Existing guest disks are never overwritten.");
         }
-        catch (Exception e) { Report(e); return 1; }
+        catch (Exception e) { Error(e); }
+        finally { busy = false; }
     }
-
-    static bool Confirm(string text)
+    void StartVm(bool installer)
     {
-        Console.WriteLine(text + "\nType YES to continue:");
-        return Console.ReadLine() == "YES";
+        if (busy || vm is { HasExited: false }) throw new IOException("The virtual machine is already running or storage is busy.");
+        CheckQemu();
+        if (!File.Exists(Program.Disk)) throw new IOException("Create the virtual disk first.");
+        if (installer && !File.Exists(settings.Iso)) throw new IOException("Choose an Android x64 ISO first.");
+        vm?.Dispose();
+        vm = new Process { StartInfo = Program.ProcessInfo(settings.Qemu, Program.Arguments(settings, Program.Disk, installer)), EnableRaisingEvents = true };
+        vm.OutputDataReceived += (_, e) => { if (e.Data is not null) Append(e.Data); };
+        vm.ErrorDataReceived += (_, e) => { if (e.Data is not null) Append(e.Data); };
+        vm.Exited += (sender, _) => { var process = (Process)sender!; Append("VM exited with code " + process.ExitCode + ". If acceleration failed, enable HypervisorPlatform and restart Windows, or try software mode."); };
+        vm.Start(); vm.BeginOutputReadLine(); vm.BeginErrorReadLine(); Append(installer ? "Starting Android ISO installer/live environment…" : "Starting installed Android from its virtual disk…");
     }
-    static void Report(Exception e)
+    void StopVm()
     {
-        Console.Error.WriteLine(e.Message);
-        try { Directory.CreateDirectory(Home); File.AppendAllText(Path.Combine(Home, "launcher.log"), $"{DateTimeOffset.Now:O} {e}\n"); } catch { }
+        if (vm is not { HasExited: false }) return;
+        if (MessageBox.Show(this, "Use Android's power menu for a clean shutdown. Force-stop the VM now? Unsaved guest data may be lost.", "Stop VM", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) { vm.Kill(true); vm.WaitForExit(); }
     }
-    static int Run(string file, params string[] args)
+    void EnableAcceleration()
     {
-        var info = new ProcessStartInfo(file) { UseShellExecute = false };
-        foreach (var arg in args) info.ArgumentList.Add(arg);
-        using var p = Process.Start(info) ?? throw new IOException("Could not start " + file);
-        p.WaitForExit();
-        return p.ExitCode;
+        if (MessageBox.Show(this, "Enable Windows Hypervisor Platform? This changes a Windows optional feature, requests administrator access and may require a restart. WSL is not installed.", "Enable virtualization", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+        Process.Start(new ProcessStartInfo("dism.exe", "/online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart") { UseShellExecute = true, Verb = "runas" });
+        Append("Complete the Windows feature installation and restart Windows before using hardware acceleration.");
     }
-    static int Wsl(bool root, IEnumerable<string> command)
+    void InstallShortcut()
     {
-        var args = new List<string> { "-d", Distro };
-        if (root) args.AddRange(new[] { "-u", "root" });
-        var cmd = command.ToArray();
-        if (cmd.Length > 0) { args.Add("--exec"); args.AddRange(cmd); }
-        return Run("wsl.exe", args.ToArray());
-    }
-    static string LinuxPath(string windowsPath)
-    {
-        var info = new ProcessStartInfo("wsl.exe") { UseShellExecute = false, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8 };
-        foreach (var arg in new[] { "-d", Distro, "--exec", "wslpath", "-u", windowsPath }) info.ArgumentList.Add(arg);
-        using var p = Process.Start(info) ?? throw new IOException("WSL could not start. Select 1 first.");
-        string result = p.StandardOutput.ReadToEnd().Trim();
-        p.WaitForExit();
-        if (p.ExitCode != 0 || !result.StartsWith('/')) throw new IOException("Cannot map the payload path. Complete Ubuntu first-run setup and confirm WSL2 is installed.");
-        return result;
-    }
-    static int Script(bool root, string name, params string[] args) => Wsl(root, new[] { "bash", LinuxPath(Path.Combine(Home, name)) }.Concat(args));
-    static void Extract()
-    {
-        foreach (string name in new[] { "setup.sh", "kernel.sh", "runtime.sh" })
-        {
-            string resource = AppAssembly.GetManifestResourceNames().Single(x => x.EndsWith("." + name, StringComparison.Ordinal));
-            using var input = AppAssembly.GetManifestResourceStream(resource)!;
-            using var output = File.Create(Path.Combine(Home, name));
-            input.CopyTo(output);
-        }
-        foreach (var pair in new[] { ("Annimu.Package", "waydroid.deb"), ("Annimu.SourceCommit", "SOURCE_COMMIT.txt"), ("Annimu.License", "LICENSE") })
-        {
-            using var input = AppAssembly.GetManifestResourceStream(pair.Item1) ?? throw new IOException("Missing build payload: " + pair.Item1);
-            using var output = File.Create(Path.Combine(Home, pair.Item2));
-            input.CopyTo(output);
-        }
-    }
-    // Preserve unrelated sections, comments and options. A preexisting module VHD requires manual handling.
-    internal static string MergeKernel(string original, string path)
-    {
-        if (path.Contains('\n') || path.Contains('\r')) throw new ArgumentException("Invalid kernel path");
-        var lines = original.Replace("\r\n", "\n").Split('\n').ToList();
-        var wsl = lines.Select((line, i) => (line, i)).Where(x => x.line.Trim().Equals("[wsl2]", StringComparison.OrdinalIgnoreCase)).Select(x => x.i).ToList();
-        if (wsl.Count > 1) throw new IOException("Multiple [wsl2] sections found. Repair .wslconfig before proceeding.");
-        if (wsl.Count == 0) { lines.Add("[wsl2]"); wsl.Add(lines.Count - 1); }
-        int end = lines.FindIndex(wsl[0] + 1, x => x.TrimStart().StartsWith('['));
-        if (end == -1) end = lines.Count;
-        for (int i = end - 1; i > wsl[0]; i--)
-        {
-            if (Regex.IsMatch(lines[i], @"^\s*kernelModules\s*=", RegexOptions.IgnoreCase))
-                throw new IOException("Your WSL config sets kernelModules. Use a separate test Windows account or configure matching kernel modules manually; automatic activation was stopped.");
-            if (Regex.IsMatch(lines[i], @"^\s*kernel\s*=", RegexOptions.IgnoreCase)) lines.RemoveAt(i);
-        }
-        lines.Insert(wsl[0] + 1, "kernel=" + path.Replace("\\", "\\\\"));
-        return string.Join("\r\n", lines).TrimEnd('\r', '\n') + "\r\n";
-    }
-    sealed record KernelState(bool Existed, string Backup, string AppliedHash);
-    static string Hash(byte[] data) => Convert.ToHexString(SHA256.HashData(data));
-    static void ActivateKernel()
-    {
-        string kernel = Path.Combine(Home, "kernel", "bzImage");
-        if (!File.Exists(kernel)) throw new IOException("Build the Binder kernel using option 5 first.");
-        if (File.Exists(StatePath)) throw new IOException("A previous activation is recorded. Restore it using R before activating another kernel.");
-        var bytes = File.ReadAllBytes(kernel);
-        if (bytes.Length < 1024 || Encoding.ASCII.GetString(bytes, 0x202, 4) != "HdrS") throw new IOException("Invalid Linux x64 kernel image.");
-        string sums = File.ReadAllText(Path.Combine(Home, "kernel", "SHA256SUMS"));
-        if (!sums.StartsWith(Hash(bytes), StringComparison.OrdinalIgnoreCase)) throw new IOException("Kernel checksum does not match the completed build.");
-        bool existed = File.Exists(Config);
-        string merged = MergeKernel(existed ? File.ReadAllText(Config) : "", kernel);
-        if (!Confirm("Activate the experimental Binder kernel for ALL WSL2 distributions under your Windows account? This may affect Docker and other WSL workloads. The current configuration will be backed up. WSL is not restarted automatically.")) return;
-        string backup = Config + ".annimu-" + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff") + ".bak";
-        if (existed) File.Copy(Config, backup, false);
-        var applied = Utf8.GetBytes(merged);
-        File.WriteAllText(StatePath, JsonSerializer.Serialize(new KernelState(existed, backup, Hash(applied))));
-        string temp = Config + ".annimu.tmp";
-        File.WriteAllBytes(temp, applied);
-        File.Move(temp, Config, true);
-        Console.WriteLine("Configuration saved. Select 7 to restart WSL, then 4 to check prerequisites. Rollback: option R.");
-    }
-    static void RestoreKernel()
-    {
-        if (!File.Exists(StatePath)) throw new IOException("No kernel configuration saved by this launcher.");
-        var state = JsonSerializer.Deserialize<KernelState>(File.ReadAllText(StatePath)) ?? throw new IOException("Invalid rollback state.");
-        if (!File.Exists(Config) || Hash(File.ReadAllBytes(Config)) != state.AppliedHash)
-            throw new IOException("WSL configuration changed since activation. Restore the saved backup manually: " + state.Backup);
-        if (!Confirm("Restore the WSL configuration saved before ANNIMU-DROID activation? WSL is not restarted automatically.")) return;
-        if (state.Existed) File.Copy(state.Backup, Config, true);
-        else File.Delete(Config);
-        File.Delete(StatePath);
-        Console.WriteLine("Previous configuration restored. Select 7 to restart WSL when ready. Android data was retained.");
-    }
-    static void InstallLauncher()
-    {
-        string target = Path.Combine(Home, "ANNIMU-DROID-Windows-x64.exe");
+        // Keep the binary next to its own installed copy, independent of the guest disk.
+        string target = Path.Combine(Program.Home, "ANNIMU-DROID-Windows-x64.exe");
         if (!Path.GetFullPath(Environment.ProcessPath!).Equals(target, StringComparison.OrdinalIgnoreCase)) File.Copy(Environment.ProcessPath!, target, true);
-        var type = Type.GetTypeFromProgID("WScript.Shell") ?? throw new IOException("Windows Script Host unavailable; launch " + target + " directly.");
-        dynamic shell = Activator.CreateInstance(type)!;
-        string shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ANNIMU-DROID Experimental.lnk");
-        dynamic link = shell.CreateShortcut(shortcut);
-        link.TargetPath = target;
-        link.WorkingDirectory = Home;
-        link.Description = "Experimental ANNIMU-DROID WSL2 setup and launcher";
-        link.Save();
-        Console.WriteLine("Installed Start Menu shortcut: " + shortcut);
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
+        dynamic shortcut = shell.CreateShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ANNIMU-DROID.lnk"));
+        shortcut.TargetPath = target; shortcut.WorkingDirectory = Program.Home; shortcut.IconLocation = target + ",0"; shortcut.Save();
+        Append("Installed ANNIMU-DROID in the Start Menu with the project icon.");
     }
-    static int SelfTest()
+    void Closing(object? sender, FormClosingEventArgs e)
     {
-        string sample = "# keep me\n[wsl2]\nmemory=4GB\nkernel=C:\\\\old\\\\bzImage\n[experimental]\nsparseVhd=true\n";
-        string result = MergeKernel(sample, @"C:\Users\Test User\kernel\bzImage");
-        if (!result.Contains("memory=4GB") || !result.Contains("[experimental]\r\nsparseVhd=true") || result.Contains("old") || !result.Contains(@"kernel=C:\\Users\\Test User\\kernel\\bzImage")) throw new Exception("Config merge failed");
-        if (MergeKernel(result, @"C:\new\bzImage").Split("kernel=").Length != 2) throw new Exception("Duplicate kernel key");
-        foreach (string bad in new[] { "[wsl2]\nkernelModules=C:\\modules.vhdx", "[wsl2]\n[wsl2]" })
-        {
-            bool rejected = false;
-            try { MergeKernel(bad, @"C:\kernel"); } catch (IOException) { rejected = true; }
-            if (!rejected) throw new Exception("Unsafe config accepted");
-        }
-        foreach (string name in new[] { "Annimu.Package", "Annimu.SourceCommit", "Annimu.License" })
-        {
-            using var stream = AppAssembly.GetManifestResourceStream(name) ?? throw new Exception("Missing " + name);
-            if (stream.Length == 0) throw new Exception("Empty " + name);
-        }
-        using (var package = AppAssembly.GetManifestResourceStream("Annimu.Package")!)
-        {
-            byte[] header = new byte[8]; package.ReadExactly(header);
-            if (Encoding.ASCII.GetString(header) != "!<arch>\n") throw new Exception("Invalid embedded Debian archive");
-        }
-        foreach (string name in new[] { "setup.sh", "kernel.sh", "runtime.sh" })
-        {
-            string resource = AppAssembly.GetManifestResourceNames().Single(x => x.EndsWith("." + name));
-            using var reader = new StreamReader(AppAssembly.GetManifestResourceStream(resource)!);
-            if (reader.ReadToEnd().Contains('\r')) throw new Exception("CRLF shell script: " + name);
-        }
-        Console.WriteLine("Self-test passed: embedded package/scripts, config preservation, duplicate keys and rollback guards.");
-        return 0;
+        if (busy) { e.Cancel = true; return; }
+        if (vm is { HasExited: false }) { StopVm(); if (!vm.HasExited) { e.Cancel = true; return; } }
+        Save(); diskLock?.Dispose(); vm?.Dispose();
     }
 }
